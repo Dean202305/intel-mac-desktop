@@ -1,0 +1,9 @@
+*.app/
+__pycache__/
+*.py[cod]
+.DS_Store
+dist/
+*.zip
+*.log
+.env
+STOP

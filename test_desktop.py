@@ -46,7 +46,7 @@ class MCPDesktopTest(unittest.TestCase):
         init = self.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "integration-test", "version": "1"}})
         self.assertEqual(init["serverInfo"]["name"], "intel-mac-desktop")
         tools = self.rpc("tools/list")["tools"]
-        self.assertEqual(len(tools), 10)
+        self.assertEqual(len(tools), 13)
         self.assertEqual(self.rpc("ping"), {})
         denied = self.rpc("tools/call", {"name": "desktop_click", "arguments": {"bundleId": FIXTURE, "x": True, "y": 1}})
         self.assertTrue(denied["isError"])
@@ -93,6 +93,49 @@ class MCPDesktopTest(unittest.TestCase):
             self.assertEqual(next(n["AXValue"] for n in nodes if n.get("AXIdentifier") == "verification-text"), message)
         finally:
             self.tool("desktop_stop", {"stopped": False})
+
+    def test_04_recover_bad_request(self):
+        for invalid in [[], ["bad"], "wrong"]:
+            self.proc.stdin.write(json.dumps({"id": 71, "method": "tools/call", "params": invalid}) + "\n")
+            self.proc.stdin.flush()
+            self.assertIn("error", json.loads(self.proc.stdout.readline()))
+            self.assertEqual(self.rpc("ping"), {})
+
+    def test_05_window_and_pointer(self):
+        inventory = self.tool("desktop_windows", {"bundleId": FIXTURE})
+        self.assertTrue(inventory["displays"])
+        window = inventory["windows"][0]
+        target = {"bundleId": FIXTURE, "windowId": window["windowId"]}
+        response = self.rpc("tools/call", {"name": "desktop_screenshot", "arguments": target})
+        self.assertFalse(response["isError"])
+        metadata = json.loads(response["content"][0]["text"])
+        self.assertEqual(metadata["displayBounds"], window["bounds"])
+        nodes = self.nodes(self.tool("desktop_tree", {"bundleId": FIXTURE})["tree"])
+        field = next(n for n in nodes if n.get("AXIdentifier") == "verification-text")
+        x = field["position"]["x"] + 12
+        y = field["position"]["y"] + 15
+        point = dict(target, x=x, y=y)
+        for invalid in [dict(point, x=-999999), dict(point, windowId=4294967295)]:
+            denied = self.rpc("tools/call", {"name": "desktop_click", "arguments": invalid})
+            self.assertTrue(denied["isError"])
+        self.assertTrue(self.tool("desktop_move", point)["targetFrontmost"])
+        self.assertTrue(self.tool("desktop_drag", dict(point, toX=x+45, toY=y))["sent"])
+        self.assertTrue(self.tool("desktop_scroll", dict(point, lines=1))["sent"])
+
+    def test_06_batch_and_resume(self):
+        target = {"bundleId": FIXTURE}
+        nodes = self.nodes(self.tool("desktop_tree", target)["tree"])
+        field = next(n for n in nodes if n.get("AXIdentifier") == "verification-text")
+        self.tool("desktop_click", dict(target, x=field["position"]["x"]+10, y=field["position"]["y"]+12))
+        self.tool("desktop_key", dict(target, key="a", modifiers=["command"]))
+        message = "你好🚀Hello é." * 100
+        result = self.tool("desktop_type", dict(target, text="😀" + message, startAt=2))
+        self.assertEqual(result["nextOffset"], len(message.encode("utf-16-le")) // 2 + 2)
+        time.sleep(0.2)
+        nodes = self.nodes(self.tool("desktop_tree", target)["tree"])
+        self.assertEqual(next(n["AXValue"] for n in nodes if n.get("AXIdentifier") == "verification-text"), message)
+        invalid = self.rpc("tools/call", {"name": "desktop_type", "arguments": dict(target, text="😀abc", startAt=1)})
+        self.assertTrue(invalid["isError"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

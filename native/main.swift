@@ -19,7 +19,7 @@ func locked() -> Bool {
     return session == nil || session?["CGSSessionScreenIsLocked"] as? Bool == true
 }
 func status() -> [String: Any] {
-    return ["accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess(),
+    return ["stopped": FileManager.default.fileExists(atPath: stopURL.path), "accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess(),
             "inputMonitoring": CGPreflightListenEventAccess(), "locked": locked(),
             "macOS": ProcessInfo.processInfo.operatingSystemVersionString,
             "coordinateSystem": "global display points, origin at top-left; screenshot provides mapping"]
@@ -27,8 +27,7 @@ func status() -> [String: Any] {
 func inputGuard() throws {
     guard !locked() else { throw DesktopError("Screen is locked. Unlock this Mac first; Locked Use is unsupported.") }
     guard AXIsProcessTrusted() else { throw DesktopError("Enable Accessibility for Intel Mac Desktop (or its responsible ChatGPT process), then retry.") }
-    let stop = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".codex/intel-mac-desktop/STOP")
-    guard !FileManager.default.fileExists(atPath: stop.path) else { throw DesktopError("Desktop input disabled by STOP file. Remove it to resume.") }
+    guard !FileManager.default.fileExists(atPath: stopURL.path) else { throw DesktopError("Desktop input disabled by STOP file. Remove it to resume.") }
 }
 func number(_ args: [String: Any], _ key: String) throws -> Double {
     guard let n = args[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite else {
@@ -50,6 +49,7 @@ func app(_ args: [String: Any]) throws -> NSRunningApplication {
 func focus(_ args: [String: Any]) throws -> NSRunningApplication {
     try inputGuard()
     let target = try app(args)
+    if target.isActive { return target }
     guard target.activate(options: [.activateIgnoringOtherApps]) else { throw DesktopError("Cannot activate application") }
     for _ in 0..<20 {
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier { return target }
@@ -93,9 +93,7 @@ func tree(_ element: AXUIElement, depth: Int, remaining: inout Int) -> [String: 
 }
 func screenshot(_ args: [String: Any]) throws -> [String: Any] {
     guard !locked(), CGPreflightScreenCaptureAccess() else { throw DesktopError("Unlock the Mac and grant Screen Recording first") }
-    let display = CGMainDisplayID()
-    let bounds = CGDisplayBounds(display)
-    guard let raw = CGDisplayCreateImage(display) else { throw DesktopError("Screen capture failed") }
+    let (raw, bounds) = try capture(args)
     let requested = (args["maxWidth"] as? NSNumber)?.intValue ?? 1440
     guard (320...2560).contains(requested) else { throw DesktopError("maxWidth must be 320...2560") }
     let width = min(raw.width, requested)
@@ -113,7 +111,7 @@ func screenshot(_ args: [String: Any]) throws -> [String: Any] {
             "displayBounds": ["x": bounds.minX, "y": bounds.minY, "width": bounds.width, "height": bounds.height],
             "pointsPerImagePixelX": bounds.width / Double(width), "pointsPerImagePixelY": bounds.height / Double(height)]
 }
-func perform(_ command: String, _ args: [String: Any]) throws -> [String: Any] {
+func performCommand(_ command: String, _ args: [String: Any]) throws -> [String: Any] {
     switch command {
     case "permissions":
         if args["request"] as? Bool == true {
@@ -139,45 +137,10 @@ func perform(_ command: String, _ args: [String: Any]) throws -> [String: Any] {
         AXUIElementSetMessagingTimeout(root, 2)
         return ["tree": tree(root, depth: depth, remaining: &remaining), "nodes": 300 - remaining]
     case "screenshot": return try screenshot(args)
-    case "click":
-        let x = try number(args, "x"), y = try number(args, "y")
-        guard CGDisplayBounds(CGMainDisplayID()).contains(CGPoint(x: x, y: y)) else { throw DesktopError("Point must lie inside main display") }
-        let button = (args["button"] as? String) ?? "left"
-        let count = (args["count"] as? NSNumber)?.intValue ?? 1
-        guard ["left", "right"].contains(button), (1...2).contains(count) else { throw DesktopError("button left/right; count 1/2") }
-        _ = try focus(args)
-        let mouse: CGMouseButton = button == "left" ? .left : .right
-        for index in 1...count {
-            for kind: CGEventType in [button == "left" ? .leftMouseDown : .rightMouseDown, button == "left" ? .leftMouseUp : .rightMouseUp] {
-                guard let event = CGEvent(mouseEventSource: nil, mouseType: kind, mouseCursorPosition: CGPoint(x: x, y: y), mouseButton: mouse) else { throw DesktopError("Mouse event failed") }
-                event.setIntegerValueField(.mouseEventClickState, value: Int64(index))
-                event.post(tap: .cghidEventTap)
-            }
-            usleep(60000)
-        }
-        return ["sent": true]
-    case "type":
-        let value = try text(args, "text")
-        guard value.utf16.count <= 10000 else { throw DesktopError("Text exceeds 10000 UTF-16 units") }
-        let target = try focus(args)
-        // Character boundaries preserve surrogate pairs; short batches support non-Latin text.
-        for character in value {
-            try inputGuard()
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier else { throw DesktopError("User changed foreground app; typing stopped") }
-            let units = Array(String(character).utf16)
-            guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else { throw DesktopError("Keyboard event failed") }
-            units.withUnsafeBufferPointer { buffer in
-                down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: buffer.baseAddress!)
-                up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: buffer.baseAddress!)
-            }
-            down.flags = []; up.flags = []
-            down.post(tap: .cghidEventTap); up.post(tap: .cghidEventTap)
-            usleep(5000)
-        }
-        return ["sent": true, "characters": value.count]
+    case "windows": return try listWindows(args)
+    case "click", "move", "drag", "scroll": return try pointer(command, args)
+    case "type": return try typeText(args)
     case "key":
-        let keys: [String: CGKeyCode] = ["return":36,"tab":48,"space":49,"delete":51,"escape":53,"left":123,"right":124,"down":125,"up":126,"a":0,"c":8,"v":9,"x":7,"z":6,"s":1,"n":45,"w":13,"f":3]
         let key = try text(args, "key").lowercased()
         guard let code = keys[key] else { throw DesktopError("Unsupported key") }
         var flags: CGEventFlags = []
@@ -186,20 +149,14 @@ func perform(_ command: String, _ args: [String: Any]) throws -> [String: Any] {
             case "option": flags.insert(.maskAlternate); case "control": flags.insert(.maskControl)
             default: throw DesktopError("Unsupported modifier") }
         }
-        _ = try focus(args)
+        let target = try focus(args)
+        let before = focusedElement(target)
+        try requireFront(target)
         for down in [true, false] {
             guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else { throw DesktopError("Keyboard event failed") }
             event.flags = down ? flags : []; event.post(tap: .cghidEventTap)
         }
-        usleep(60000)
-        return ["sent": true]
-    case "scroll":
-        let amount = try number(args, "lines")
-        guard amount.rounded() == amount, (-100...100).contains(amount) else { throw DesktopError("lines must be integer -100...100") }
-        _ = try focus(args)
-        guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: Int32(amount), wheel2: 0, wheel3: 0) else { throw DesktopError("Scroll event failed") }
-        event.post(tap: .cghidEventTap)
-        return ["sent": true]
+        return feedback(target, before: before)
     default: throw DesktopError("Unknown command")
     }
 }
@@ -231,14 +188,42 @@ final class Fixture: NSObject {
     }
 }
 
-_ = NSApplication.shared
-if CommandLine.arguments.contains("--fixture") { Fixture().run() }
-else {
-    NSApplication.shared.setActivationPolicy(.prohibited)
+func respond(_ data: Data) {
     do {
-        let data = FileHandle.standardInput.readDataToEndOfFile()
-        guard let request = try JSONSerialization.jsonObject(with: data) as? [String: Any], let command = request["command"] as? String else { throw DesktopError("Expected JSON command") }
-        let result = try perform(command, request["arguments"] as? [String: Any] ?? [:])
+        guard let request = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let command = request["command"] as? String else { throw DesktopError("Expected JSON command") }
+        let arguments = request["arguments"] as? [String: Any] ?? [:]
+        let result: [String: Any]
+        if ["activate", "click", "drag", "move", "scroll", "key", "type"].contains(command) {
+            result = try withInputLock { try performCommand(command, arguments) }
+        } else {
+            result = try performCommand(command, arguments)
+        }
         emit(["ok": true, "result": result] as [String: Any])
-    } catch { emit(["ok": false, "error": String(describing: error)] as [String: Any]); exit(1) }
+    } catch {
+        emit(["ok": false, "error": String(describing: error)] as [String: Any])
+    }
+}
+
+_ = NSApplication.shared
+if CommandLine.arguments.contains("--fixture") {
+    Fixture().run()
+} else if CommandLine.arguments.contains("--worker") {
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    DispatchQueue.global().async {
+        while let line = readLine() {
+            DispatchQueue.main.sync { autoreleasepool { respond(Data(line.utf8)) } }
+        }
+        DispatchQueue.main.async { NSApplication.shared.terminate(nil) }
+    }
+    NSApplication.shared.run()
+} else if CommandLine.arguments.contains("--menu") || isatty(STDIN_FILENO) != 0 || fcntl(STDIN_FILENO, F_GETFL) < 0 {
+    try DesktopMenu().run()
+} else {
+    let data = FileHandle.standardInput.readDataToEndOfFile()
+    if data.isEmpty {
+        try DesktopMenu().run()
+    } else {
+        respond(data)
+    }
 }
